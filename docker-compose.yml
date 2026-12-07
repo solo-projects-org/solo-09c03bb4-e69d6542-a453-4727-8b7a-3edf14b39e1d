@@ -1,0 +1,21 @@
+services:
+  elevation-api:
+    build: .
+    image: elevation-api:1.0.0
+    container_name: elevation-api
+    ports:
+      - "8000:8000"
+    environment:
+      ELEVATION_DB: /data/elevation.db
+      MAX_CELLS: "10000"
+    volumes:
+      - elevation-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  elevation-data:
