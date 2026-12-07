@@ -1,11 +1,11 @@
-"""FastAPI 入口：入库、撤回、矩形领图、凭号查订正。"""
+"""FastAPI 入口：入库、撤回、矩形领图、凭号查订正、接边复核。"""
 from __future__ import annotations
 
 import sqlite3
 
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 
 from . import config, db, storage
 from .schemas import (
@@ -15,6 +15,8 @@ from .schemas import (
     RectangleIn,
     RoundIn,
     RoundOut,
+    SeamReviewIn,
+    SeamReviewOut,
     WithdrawIn,
     WithdrawOut,
 )
@@ -30,9 +32,11 @@ app = FastAPI(
     title="洪水模型分区高程底图服务",
     description=(
         "测次网格高程按收件顺序入库；支持测次撤回、矩形领图（每格取最新"
-        "未撤回读数，无读数标缺测，返回领取号）以及凭领取号查订正。"
+        "未撤回读数，无读数标缺测，返回领取号）、凭领取号查订正，以及"
+        "拼图接边复核（矩形+非负毫米差限，按不同测次同格对照找疑似错台，"
+        "比对数据按矩形缓存并随入库/撤回触及失效）。"
     ),
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
 )
 
@@ -144,3 +148,75 @@ def corrections(claim_id: int) -> CorrectionOut:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------- 接边复核
+
+def _run_seam_review(body: SeamReviewIn) -> SeamReviewOut:
+    """接边复核共用实现：单次 IMMEDIATE 事务内完成缓存判定/比对/写缓存，
+    保证一次复核全程只使用同一份已提交数据。"""
+    _rectangle_cell_count(body)
+    conn = db.get_conn()
+    try:
+        with db.transaction(conn, write=True):
+            result = storage.review_seams(
+                conn,
+                body.x_min, body.x_max, body.y_min, body.y_max,
+                body.limit_mm,
+            )
+        return SeamReviewOut(**result)
+    except sqlite3.OperationalError as exc:
+        # 锁等待/写失败：事务已回滚，既有缓存与原始数据不受影响，可重试
+        raise HTTPException(status_code=503, detail=f"服务繁忙，请重试: {exc}") from exc
+    finally:
+        conn.close()
+
+
+@app.post(
+    "/reviews/seams",
+    response_model=SeamReviewOut,
+    tags=["接边复核"],
+    summary="接边复核：矩形+非负毫米差限，找疑似错台接边（主路径）",
+)
+@app.post(
+    "/maps/seam-reviews",
+    response_model=SeamReviewOut,
+    tags=["接边复核"],
+    summary="接边复核（兼容路径 /maps/seam-reviews）",
+)
+@app.post(
+    "/seam-reviews",
+    response_model=SeamReviewOut,
+    tags=["接边复核"],
+    summary="接边复核（兼容路径 /seam-reviews）",
+)
+def review_seams(body: SeamReviewIn) -> SeamReviewOut:
+    """检查至少一端在矩形内的横竖邻边。
+
+    沿用领图取数规则（每格取最新未撤回读数），只复核两端都有读数且
+    来自不同测次的边；以较早测次在较新一端格点上的高程作同格对照，
+    绝对差严格超过 limit_mm 的边列入 suspect_edges（含两端坐标、
+    测次号与两笔高程）；较早测次在该格无读数的边列入
+    uncompared_edges（仅两端坐标与测次号）。
+    """
+    return _run_seam_review(body)
+
+
+@app.get(
+    "/reviews/seams",
+    response_model=SeamReviewOut,
+    tags=["接边复核"],
+    summary="接边复核（GET 查询参数形式，便于浏览器/手工试跑）",
+)
+def review_seams_get(
+    x_min: int = Query(...),
+    x_max: int = Query(...),
+    y_min: int = Query(...),
+    y_max: int = Query(...),
+    limit_mm: int = Query(..., ge=0),
+) -> SeamReviewOut:
+    body = SeamReviewIn(
+        x_min=x_min, x_max=x_max, y_min=y_min, y_max=y_max,
+        limit_mm=limit_mm,
+    )
+    return _run_seam_review(body)
